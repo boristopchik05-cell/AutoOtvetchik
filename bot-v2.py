@@ -126,23 +126,19 @@ def format_menu_text(user: dict) -> str:
     call_txt = "ВКЛ" if user.get("btn_call", 1) else "ВЫКЛ"
     ask_txt = "ВКЛ" if user.get("btn_ask", 1) else "ВЫКЛ"
 
-    return (
-        "🤖 <b>Панель управления автоответчиком</b>
-
-"
-        f"🔗 <b>Telegram Business:</b> {conn_status}
-"
-        f"💳 <b>Подписка:</b> {sub_status}
-"
-        f"🔘 <b>Кнопки под ответом:</b> Вызов ({call_txt}) | Вопрос ({ask_txt})
-
-"
-        f"💬 <b>Ваш текущий текст:</b>
-<code>{user['reply_text']}</code>
-
-"
-        "<i>Подключение: Настройки Telegram → Telegram Business → Чат-боты → выберите этого бота.</i>"
-    )
+    lines = [
+        "🤖 <b>Панель управления автоответчиком</b>",
+        "",
+        f"🔗 <b>Telegram Business:</b> {conn_status}",
+        f"💳 <b>Подписка:</b> {sub_status}",
+        f"🔘 <b>Кнопки под ответом:</b> Вызов ({call_txt}) | Вопрос ({ask_txt})",
+        "",
+        "💬 <b>Ваш текущий текст:</b>",
+        f"<code>{user['reply_text']}</code>",
+        "",
+        "<i>Подключение: Настройки Telegram → Telegram Business → Чат-боты → выберите этого бота.</i>",
+    ]
+    return "\n".join(lines)
 
 # --- СТАРТ И ОБРАБОТКА ПЕРЕХОДОВ С КНОПОК СОБЕСЕДНИКА ---
 @router.message(CommandStart())
@@ -168,8 +164,7 @@ async def cmd_start(message: Message, state: FSMContext):
         try:
             await bot.send_message(
                 owner_id,
-                f"🚨 <b>СРОЧНЫЙ ВЫЗОВ!</b>
-Вас экстренно вызывает <b>{caller_name}</b>{caller_user}!",
+                f"🚨 <b>СРОЧНЫЙ ВЫЗОВ!</b>\nВас экстренно вызывает <b>{caller_name}</b>{caller_user}!",
                 parse_mode="HTML",
             )
             await status_msg.edit_text(f"✅ {owner_tag} успешно вызван! Уведомление доставлено.")
@@ -225,13 +220,9 @@ async def process_visitor_question(message: Message, state: FSMContext):
     try:
         await bot.send_message(
             owner_id,
-            f"📩 <b>Новый вопрос через автоответчик!</b>
-"
-            f"👤 <b>От:</b> {sender_name}{sender_user}
-
-"
-            f"💬 <b>Вопрос:</b>
-{message.text}",
+            f"📩 <b>Новый вопрос через автоответчик!</b>\n"
+            f"👤 <b>От:</b> {sender_name}{sender_user}\n\n"
+            f"💬 <b>Вопрос:</b>\n{message.text}",
             parse_mode="HTML",
         )
         await message.answer("✅ Ваш вопрос успешно отправлен! Ожидайте ответа в личных сообщениях.")
@@ -259,14 +250,9 @@ async def cb_back_to_main(call: CallbackQuery):
 async def cb_func_buttons(call: CallbackQuery):
     user = await get_user(call.from_user.id, call.from_user.username)
     text = (
-        "🔘 <b>Настройка функциональных кнопок</b>
-
-"
-        "Выберите, какие кнопки будут прикрепляться под текстом вашего автоответчика:
-
-"
-        "• <b>🚨 Экстренный вызов</b> — собеседник нажимает кнопку, и бот присылает вам срочное уведомление о вызове.
-"
+        "🔘 <b>Настройка функциональных кнопок</b>\n\n"
+        "Выберите, какие кнопки будут прикрепляться под текстом вашего автоответчика:\n\n"
+        "• <b>🚨 Экстренный вызов</b> — собеседник нажимает кнопку, и бот присылает вам срочное уведомление о вызове.\n"
         "• <b>❓ Задать вопрос</b> — собеседник пишет свой вопрос в боте, и он сразу пересылается вам."
     )
     await call.message.edit_text(text, reply_markup=get_func_buttons_kb(user), parse_mode="HTML")
@@ -327,9 +313,7 @@ async def save_new_text(message: Message, state: FSMContext):
         await db.commit()
     await state.clear()
     user = await get_user(message.from_user.id, message.from_user.username)
-    await message.answer("✅ Текст автоответчика обновлен!
-
-" + format_menu_text(user), reply_markup=get_main_kb(user), parse_mode="HTML")
+    await message.answer("✅ Текст автоответчика обновлен!\n\n" + format_menu_text(user), reply_markup=get_main_kb(user), parse_mode="HTML")
 
 # --- ОПЛАТА В TELEGRAM STARS ---
 @router.callback_query(F.data == "buy_sub")
@@ -412,7 +396,6 @@ async def on_business_message(message: Message):
 
     owner = dict(owner)
 
-    # Не отвечаем на собственные исходящие сообщения владельца аккаунта
     if sender_id == owner["user_id"]:
         logger.info("[BUSINESS_MSG] Пропуск: исходящее сообщение от самого владельца.")
         return
@@ -425,7 +408,6 @@ async def on_business_message(message: Message):
         logger.info("[BUSINESS_MSG] Пропуск: подписка не активна.")
         return
 
-    # Формируем кнопки под сообщением автоответчика
     me = await bot.get_me()
     bot_username = me.username
     buttons = []
@@ -467,9 +449,7 @@ async def cmd_admin(message: Message):
             total = (await c1.fetchone())[0]
         async with db.execute("SELECT COUNT(*) FROM users WHERE connection_id IS NOT NULL") as c2:
             connected = (await c2.fetchone())[0]
-    await message.answer(f"📊 <b>Статистика бота:</b>
-Всего пользователей: {total}
-Подключили Business: {connected}", parse_mode="HTML")
+    await message.answer(f"📊 <b>Статистика бота:</b>\nВсего пользователей: {total}\nПодключили Business: {connected}", parse_mode="HTML")
 
 async def main():
     await init_db()
