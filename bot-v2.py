@@ -69,21 +69,15 @@ async def init_db():
 async def get_user(user_id: int, username: str = None):
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
+        await db.execute(
+            "INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)",
+            (user_id, username),
+        )
+        if username:
+            await db.execute("UPDATE users SET username = ? WHERE user_id = ?", (username, user_id))
+        await db.commit()
         async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as cursor:
             row = await cursor.fetchone()
-            if not row:
-                await db.execute(
-                    "INSERT INTO users (user_id, username) VALUES (?, ?)",
-                    (user_id, username),
-                )
-                await db.commit()
-                async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as c2:
-                    row = await c2.fetchone()
-            elif username and row["username"] != username:
-                await db.execute("UPDATE users SET username = ? WHERE user_id = ?", (username, user_id))
-                await db.commit()
-                async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as c2:
-                    row = await c2.fetchone()
             return dict(row)
 
 def is_sub_active(user: dict) -> bool:
@@ -138,7 +132,8 @@ def format_menu_text(user: dict) -> str:
         "",
         "<i>Подключение: Настройки Telegram → Telegram Business → Чат-боты → выберите этого бота.</i>",
     ]
-    return "\n".join(lines)
+    return "
+".join(lines)
 
 # --- СТАРТ И ОБРАБОТКА ПЕРЕХОДОВ С КНОПОК СОБЕСЕДНИКА ---
 @router.message(CommandStart())
@@ -164,7 +159,8 @@ async def cmd_start(message: Message, state: FSMContext):
         try:
             await bot.send_message(
                 owner_id,
-                f"🚨 <b>СРОЧНЫЙ ВЫЗОВ!</b>\nВас экстренно вызывает <b>{caller_name}</b>{caller_user}!",
+                f"🚨 <b>СРОЧНЫЙ ВЫЗОВ!</b>
+Вас экстренно вызывает <b>{caller_name}</b>{caller_user}!",
                 parse_mode="HTML",
             )
             await status_msg.edit_text(f"✅ {owner_tag} успешно вызван! Уведомление доставлено.")
@@ -220,9 +216,13 @@ async def process_visitor_question(message: Message, state: FSMContext):
     try:
         await bot.send_message(
             owner_id,
-            f"📩 <b>Новый вопрос через автоответчик!</b>\n"
-            f"👤 <b>От:</b> {sender_name}{sender_user}\n\n"
-            f"💬 <b>Вопрос:</b>\n{message.text}",
+            f"📩 <b>Новый вопрос через автоответчик!</b>
+"
+            f"👤 <b>От:</b> {sender_name}{sender_user}
+
+"
+            f"💬 <b>Вопрос:</b>
+{message.text}",
             parse_mode="HTML",
         )
         await message.answer("✅ Ваш вопрос успешно отправлен! Ожидайте ответа в личных сообщениях.")
@@ -250,9 +250,14 @@ async def cb_back_to_main(call: CallbackQuery):
 async def cb_func_buttons(call: CallbackQuery):
     user = await get_user(call.from_user.id, call.from_user.username)
     text = (
-        "🔘 <b>Настройка функциональных кнопок</b>\n\n"
-        "Выберите, какие кнопки будут прикрепляться под текстом вашего автоответчика:\n\n"
-        "• <b>🚨 Экстренный вызов</b> — собеседник нажимает кнопку, и бот присылает вам срочное уведомление о вызове.\n"
+        "🔘 <b>Настройка функциональных кнопок</b>
+
+"
+        "Выберите, какие кнопки будут прикрепляться под текстом вашего автоответчика:
+
+"
+        "• <b>🚨 Экстренный вызов</b> — собеседник нажимает кнопку, и бот присылает вам срочное уведомление о вызове.
+"
         "• <b>❓ Задать вопрос</b> — собеседник пишет свой вопрос в боте, и он сразу пересылается вам."
     )
     await call.message.edit_text(text, reply_markup=get_func_buttons_kb(user), parse_mode="HTML")
@@ -313,7 +318,9 @@ async def save_new_text(message: Message, state: FSMContext):
         await db.commit()
     await state.clear()
     user = await get_user(message.from_user.id, message.from_user.username)
-    await message.answer("✅ Текст автоответчика обновлен!\n\n" + format_menu_text(user), reply_markup=get_main_kb(user), parse_mode="HTML")
+    await message.answer("✅ Текст автоответчика обновлен!
+
+" + format_menu_text(user), reply_markup=get_main_kb(user), parse_mode="HTML")
 
 # --- ОПЛАТА В TELEGRAM STARS ---
 @router.callback_query(F.data == "buy_sub")
@@ -449,7 +456,9 @@ async def cmd_admin(message: Message):
             total = (await c1.fetchone())[0]
         async with db.execute("SELECT COUNT(*) FROM users WHERE connection_id IS NOT NULL") as c2:
             connected = (await c2.fetchone())[0]
-    await message.answer(f"📊 <b>Статистика бота:</b>\nВсего пользователей: {total}\nПодключили Business: {connected}", parse_mode="HTML")
+    await message.answer(f"📊 <b>Статистика бота:</b>
+Всего пользователей: {total}
+Подключили Business: {connected}", parse_mode="HTML")
 
 async def main():
     await init_db()
