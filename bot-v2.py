@@ -22,6 +22,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "8772336797:AAGmrZF6tEJ9CtSf2b8qK24uoqPiuCjx8
 ADMIN_ID = int(os.getenv("ADMIN_ID", "6323092696"))
 SUB_PRICE_STARS = 25
 TRIAL_DAYS = 3
+MAX_TRIGGERS = 15
 DB_PATH = "database.db"
 # =============================================
 
@@ -39,6 +40,10 @@ class EditTextState(StatesGroup):
 class AskQuestionState(StatesGroup):
     waiting_for_question = State()
 
+class TriggerState(StatesGroup):
+    waiting_for_keyword = State()
+    waiting_for_response = State()
+
 # --- БАЗА ДАННЫХ ---
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
@@ -53,6 +58,14 @@ async def init_db():
                 trial_used INTEGER DEFAULT 0,
                 btn_call INTEGER DEFAULT 1,
                 btn_ask INTEGER DEFAULT 1
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS triggers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                keyword TEXT,
+                response_text TEXT
             )
         """)
         for col_sql in [
@@ -80,6 +93,16 @@ async def get_user(user_id: int, username: str = None):
             row = await cursor.fetchone()
             return dict(row)
 
+async def get_user_triggers(user_id: int) -> list:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT id, keyword, response_text FROM triggers WHERE user_id = ? ORDER BY id ASC",
+            (user_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [dict(r) for r in rows]
+
 def is_sub_active(user: dict) -> bool:
     if not user.get("sub_until"):
         return False
@@ -93,7 +116,8 @@ def is_sub_active(user: dict) -> bool:
 def get_main_kb(user: dict) -> InlineKeyboardMarkup:
     status_btn = "🟢 Автоответчик: ВКЛ" if user["is_active"] else "🔴 Автоответчик: ВЫКЛ"
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✏️ Изменить текст ответа", callback_data="edit_text")],
+        [InlineKeyboardButton(text="✏️ Изменить основной текст", callback_data="edit_text")],
+        [InlineKeyboardButton(text="🎯 Триггеры (ключевые слова)", callback_data="triggers_menu")],
         [InlineKeyboardButton(text="🔘 Функциональные кнопки", callback_data="func_buttons")],
         [InlineKeyboardButton(text=status_btn, callback_data="toggle_active")],
         [InlineKeyboardButton(text=f"⭐ Продлить подписку ({SUB_PRICE_STARS} Stars)", callback_data="buy_sub")],
@@ -109,7 +133,32 @@ def get_func_buttons_kb(user: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back_to_main")],
     ])
 
-def format_menu_text(user: dict) -> str:
+def get_triggers_kb(triggers: list) -> InlineKeyboardMarkup:
+    rows = []
+    if len(triggers) < MAX_TRIGGERS:
+        rows.append([InlineKeyboardButton(text="➕ Добавить триггер", callback_data="add_trigger")])
+    for tr in triggers:
+        kw_short = tr["keyword"][:25] + ("…" if len(tr["keyword"]) > 25 else "")
+        rows.append([InlineKeyboardButton(text=f"🗑 Удалить: «{kw_short}»", callback_data=f"del_tr_{tr['id']}")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back_to_main")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def format_triggers_text(triggers: list) -> str:
+    lines = [
+        f"🎯 <b>Триггеры по ключевым словам ({len(triggers)}/{MAX_TRIGGERS})</b>",
+        "",
+        "Если собеседник напишет слово из списка, бот отправит специальный ответ вместо обычного.",
+        "",
+    ]
+    if not triggers:
+        lines.append("<i>У вас пока нет ни одного триггера. Нажмите «Добавить триггер», чтобы создать первый.</i>")
+    else:
+        for i, tr in enumerate(triggers, 1):
+            resp_short = tr["response_text"][:60] + ("…" if len(tr["response_text"]) > 60 else "")
+            lines.append(f"{i}. <b>«{tr['keyword']}»</b> → <i>{resp_short}</i>")
+    return "\n".join(lines)
+
+def format_menu_text(user: dict, triggers_count: int = 0) -> str:
     conn_status = "✅ Подключен" if user.get("connection_id") else "❌ Не подключен"
     if is_sub_active(user):
         until_dt = datetime.fromisoformat(user["sub_until"]).strftime("%d.%m.%Y %H:%M")
@@ -125,9 +174,10 @@ def format_menu_text(user: dict) -> str:
         "",
         f"🔗 <b>Telegram Business:</b> {conn_status}",
         f"💳 <b>Подписка:</b> {sub_status}",
+        f"🎯 <b>Активных триггеров:</b> {triggers_count} из {MAX_TRIGGERS}",
         f"🔘 <b>Кнопки под ответом:</b> Вызов ({call_txt}) | Вопрос ({ask_txt})",
         "",
-        "💬 <b>Ваш текущий текст:</b>",
+        "💬 <b>Основной текст автоответчика:</b>",
         f"<code>{user['reply_text']}</code>",
         "",
         "<i>Подключение: Настройки Telegram → Telegram Business → Чат-боты → выберите этого бота.</i>",
@@ -188,7 +238,8 @@ async def cmd_start(message: Message, state: FSMContext):
         return
 
     user = await get_user(message.from_user.id, message.from_user.username)
-    await message.answer(format_menu_text(user), reply_markup=get_main_kb(user), parse_mode="HTML")
+    triggers = await get_user_triggers(message.from_user.id)
+    await message.answer(format_menu_text(user, len(triggers)), reply_markup=get_main_kb(user), parse_mode="HTML")
 
 @router.callback_query(F.data == "cancel_ask")
 async def cb_cancel_ask(call: CallbackQuery, state: FSMContext):
@@ -221,20 +272,114 @@ async def process_visitor_question(message: Message, state: FSMContext):
         logger.error(f"Ошибка отправки вопроса: {e}")
         await message.answer("❌ Не удалось отправить вопрос пользователю.")
 
+# --- УПРАВЛЕНИЕ ТРИГГЕРАМИ ---
+@router.callback_query(F.data == "triggers_menu")
+async def cb_triggers_menu(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    triggers = await get_user_triggers(call.from_user.id)
+    await call.message.edit_text(
+        format_triggers_text(triggers),
+        reply_markup=get_triggers_kb(triggers),
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+@router.callback_query(F.data == "add_trigger")
+async def cb_add_trigger(call: CallbackQuery, state: FSMContext):
+    triggers = await get_user_triggers(call.from_user.id)
+    if len(triggers) >= MAX_TRIGGERS:
+        await call.answer(f"Достигнут лимит в {MAX_TRIGGERS} триггеров!", show_alert=True)
+        return
+    await state.set_state(TriggerState.waiting_for_keyword)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="triggers_menu")]
+    ])
+    await call.message.edit_text(
+        "🔑 <b>Шаг 1 из 2.</b>\nВведите ключевое слово или фразу, на которую должен реагировать бот (например: <code>прайс</code>, <code>карта</code> или <code>адрес</code>):",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+@router.message(TriggerState.waiting_for_keyword, F.text)
+async def process_trigger_keyword(message: Message, state: FSMContext):
+    keyword = message.text.strip().lower()[:100]
+    if not keyword:
+        await message.answer("Введите непустое ключевое слово:")
+        return
+    await state.update_data(trigger_keyword=keyword)
+    await state.set_state(TriggerState.waiting_for_response)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="triggers_menu")]
+    ])
+    await message.answer(
+        f"💬 <b>Шаг 2 из 2.</b>\nТеперь отправьте текст, которым бот ответит на слово <b>«{keyword}»</b>:",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+@router.message(TriggerState.waiting_for_response, F.text)
+async def process_trigger_response(message: Message, state: FSMContext):
+    data = await state.get_data()
+    keyword = data.get("trigger_keyword")
+    response_text = message.text.strip()[:1000]
+    await state.clear()
+
+    if not keyword or not response_text:
+        await message.answer("Ошибка сохранения триггера. Попробуйте снова.")
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO triggers (user_id, keyword, response_text) VALUES (?, ?, ?)",
+            (message.from_user.id, keyword, response_text),
+        )
+        await db.commit()
+
+    triggers = await get_user_triggers(message.from_user.id)
+    await message.answer(
+        f"✅ Триггер <b>«{keyword}»</b> добавлен!\n\n" + format_triggers_text(triggers),
+        reply_markup=get_triggers_kb(triggers),
+        parse_mode="HTML",
+    )
+
+@router.callback_query(F.data.startswith("del_tr_"))
+async def cb_delete_trigger(call: CallbackQuery):
+    try:
+        tr_id = int(call.data.replace("del_tr_", ""))
+    except ValueError:
+        await call.answer("Ошибка удаления")
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM triggers WHERE id = ? AND user_id = ?", (tr_id, call.from_user.id))
+        await db.commit()
+
+    triggers = await get_user_triggers(call.from_user.id)
+    await call.message.edit_text(
+        format_triggers_text(triggers),
+        reply_markup=get_triggers_kb(triggers),
+        parse_mode="HTML",
+    )
+    await call.answer("Триггер удален")
+
 # --- УПРАВЛЕНИЕ ЛИЧНЫМ КАБИНЕТОМ ---
 @router.callback_query(F.data == "refresh_menu")
 async def cb_refresh(call: CallbackQuery):
     user = await get_user(call.from_user.id, call.from_user.username)
+    triggers = await get_user_triggers(call.from_user.id)
     try:
-        await call.message.edit_text(format_menu_text(user), reply_markup=get_main_kb(user), parse_mode="HTML")
+        await call.message.edit_text(format_menu_text(user, len(triggers)), reply_markup=get_main_kb(user), parse_mode="HTML")
     except Exception:
         pass
     await call.answer("Обновлено")
 
 @router.callback_query(F.data == "back_to_main")
-async def cb_back_to_main(call: CallbackQuery):
+async def cb_back_to_main(call: CallbackQuery, state: FSMContext):
+    await state.clear()
     user = await get_user(call.from_user.id, call.from_user.username)
-    await call.message.edit_text(format_menu_text(user), reply_markup=get_main_kb(user), parse_mode="HTML")
+    triggers = await get_user_triggers(call.from_user.id)
+    await call.message.edit_text(format_menu_text(user, len(triggers)), reply_markup=get_main_kb(user), parse_mode="HTML")
     await call.answer()
 
 @router.callback_query(F.data == "func_buttons")
@@ -274,26 +419,28 @@ async def cb_toggle_btn_ask(call: CallbackQuery):
 @router.callback_query(F.data == "toggle_active")
 async def cb_toggle(call: CallbackQuery):
     user = await get_user(call.from_user.id, call.from_user.username)
+    triggers = await get_user_triggers(call.from_user.id)
     new_status = 0 if user["is_active"] else 1
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE users SET is_active = ? WHERE user_id = ?", (new_status, call.from_user.id))
         await db.commit()
     user["is_active"] = new_status
-    await call.message.edit_text(format_menu_text(user), reply_markup=get_main_kb(user), parse_mode="HTML")
+    await call.message.edit_text(format_menu_text(user, len(triggers)), reply_markup=get_main_kb(user), parse_mode="HTML")
     await call.answer("Статус изменен")
 
 @router.callback_query(F.data == "edit_text")
 async def cb_edit_text(call: CallbackQuery, state: FSMContext):
     await state.set_state(EditTextState.waiting_for_text)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_edit")]])
-    await call.message.edit_text("✍️ Отправьте новый текст для автоответчика следующим сообщением:", reply_markup=kb)
+    await call.message.edit_text("✍️ Отправьте новый основной текст для автоответчика следующим сообщением:", reply_markup=kb)
     await call.answer()
 
 @router.callback_query(F.data == "cancel_edit")
 async def cb_cancel_edit(call: CallbackQuery, state: FSMContext):
     await state.clear()
     user = await get_user(call.from_user.id, call.from_user.username)
-    await call.message.edit_text(format_menu_text(user), reply_markup=get_main_kb(user), parse_mode="HTML")
+    triggers = await get_user_triggers(call.from_user.id)
+    await call.message.edit_text(format_menu_text(user, len(triggers)), reply_markup=get_main_kb(user), parse_mode="HTML")
     await call.answer("Отменено")
 
 @router.message(EditTextState.waiting_for_text, F.text)
@@ -304,14 +451,15 @@ async def save_new_text(message: Message, state: FSMContext):
         await db.commit()
     await state.clear()
     user = await get_user(message.from_user.id, message.from_user.username)
-    await message.answer("✅ Текст автоответчика обновлен!\n\n" + format_menu_text(user), reply_markup=get_main_kb(user), parse_mode="HTML")
+    triggers = await get_user_triggers(message.from_user.id)
+    await message.answer("✅ Основной текст обновлен!\n\n" + format_menu_text(user, len(triggers)), reply_markup=get_main_kb(user), parse_mode="HTML")
 
 # --- ОПЛАТА В TELEGRAM STARS ---
 @router.callback_query(F.data == "buy_sub")
 async def cb_buy_sub(call: CallbackQuery):
     await call.message.answer_invoice(
         title="Подписка на автоответчик (30 дней)",
-        description="Автоматические ответы в личных сообщениях Telegram Business на 30 дней.",
+        description="Автоматические ответы и триггеры в Telegram Business на 30 дней.",
         payload="sub_30_days",
         provider_token="",
         currency="XTR",
@@ -326,6 +474,7 @@ async def on_pre_checkout(query: PreCheckoutQuery):
 @router.message(F.successful_payment)
 async def on_successful_payment(message: Message):
     user = await get_user(message.from_user.id, message.from_user.username)
+    triggers = await get_user_triggers(message.from_user.id)
     now = datetime.now()
     current_until = datetime.fromisoformat(user["sub_until"]) if is_sub_active(user) else now
     new_until = (current_until + timedelta(days=30)).isoformat()
@@ -388,16 +537,21 @@ async def on_business_message(message: Message):
     owner = dict(owner)
 
     if sender_id == owner["user_id"]:
-        logger.info("[BUSINESS_MSG] Пропуск: исходящее сообщение от самого владельца.")
         return
 
-    if not owner["is_active"]:
-        logger.info("[BUSINESS_MSG] Пропуск: автоответчик выключен пользователем.")
+    if not owner["is_active"] or not is_sub_active(owner):
         return
 
-    if not is_sub_active(owner):
-        logger.info("[BUSINESS_MSG] Пропуск: подписка не активна.")
-        return
+    # Проверяем триггеры по ключевым словам
+    reply_text = owner["reply_text"]
+    incoming_text = (message.text or message.caption or "").lower()
+    if incoming_text:
+        triggers = await get_user_triggers(owner["user_id"])
+        for tr in triggers:
+            if tr["keyword"] in incoming_text:
+                reply_text = tr["response_text"]
+                logger.info(f"[BUSINESS_MSG] Сработал триггер «{tr['keyword']}»")
+                break
 
     me = await bot.get_me()
     bot_username = me.username
@@ -422,13 +576,13 @@ async def on_business_message(message: Message):
     try:
         await bot.send_message(
             chat_id=message.chat.id,
-            text=owner["reply_text"],
+            text=reply_text,
             reply_markup=reply_markup,
             business_connection_id=conn_id,
         )
         logger.info(f"[BUSINESS_MSG] Успешно отправлен автоответ в chat_id={message.chat.id}")
     except Exception as e:
-        logger.error(f"[BUSINESS_MSG] Ошибка отправки сообщения через business_connection_id: {e}")
+        logger.error(f"[BUSINESS_MSG] Ошибка отправки сообщения: {e}")
 
 # --- АДМИН-КОМАНДА ---
 @router.message(Command("admin"))
@@ -440,11 +594,22 @@ async def cmd_admin(message: Message):
             total = (await c1.fetchone())[0]
         async with db.execute("SELECT COUNT(*) FROM users WHERE connection_id IS NOT NULL") as c2:
             connected = (await c2.fetchone())[0]
-    await message.answer(f"📊 <b>Статистика бота:</b>\nВсего пользователей: {total}\nПодключили Business: {connected}", parse_mode="HTML")
+        async with db.execute("SELECT COUNT(*) FROM triggers") as c3:
+            total_tr = (await c3.fetchone())[0]
+    await message.answer(
+        f"📊 <b>Статистика бота:</b>\n"
+        f"Всего пользователей: {total}\n"
+        f"Подключили Business: {connected}\n"
+        f"Создано триггеров: {total_tr}",
+        parse_mode="HTML",
+    )
 
 async def main():
     await init_db()
-    await dp.start_polling(bot, allowed_updates=["message", "callback_query", "pre_checkout_query", "business_connection", "business_message"])
+    await dp.start_polling(
+        bot,
+        allowed_updates=["message", "callback_query", "pre_checkout_query", "business_connection", "business_message"],
+    )
 
 if __name__ == "__main__":
     asyncio.run(main())
