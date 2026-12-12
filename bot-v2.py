@@ -23,6 +23,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "6323092696"))
 SUB_PRICE_STARS = 25
 TRIAL_DAYS = 3
 MAX_TRIGGERS = 15
+OFFLINE_TIMEOUT_MIN = 3  # Сколько минут после последнего сообщения владелец считается «не в сети»
 DB_PATH = "database.db"
 # =============================================
 
@@ -57,7 +58,9 @@ async def init_db():
                 sub_until TEXT,
                 trial_used INTEGER DEFAULT 0,
                 btn_call INTEGER DEFAULT 1,
-                btn_ask INTEGER DEFAULT 1
+                btn_ask INTEGER DEFAULT 1,
+                only_offline INTEGER DEFAULT 1,
+                last_active TEXT
             )
         """)
         await db.execute("""
@@ -72,6 +75,8 @@ async def init_db():
             "ALTER TABLE users ADD COLUMN username TEXT",
             "ALTER TABLE users ADD COLUMN btn_call INTEGER DEFAULT 1",
             "ALTER TABLE users ADD COLUMN btn_ask INTEGER DEFAULT 1",
+            "ALTER TABLE users ADD COLUMN only_offline INTEGER DEFAULT 1",
+            "ALTER TABLE users ADD COLUMN last_active TEXT",
         ]:
             try:
                 await db.execute(col_sql)
@@ -112,13 +117,29 @@ def is_sub_active(user: dict) -> bool:
     except ValueError:
         return False
 
+def is_owner_online(user: dict) -> bool:
+    last_act = user.get("last_active")
+    if not last_act:
+        return False
+    try:
+        last_dt = datetime.fromisoformat(last_act)
+        return (datetime.now() - last_dt) < timedelta(minutes=OFFLINE_TIMEOUT_MIN)
+    except ValueError:
+        return False
+
 # --- КЛАВИАТУРЫ ---
 def get_main_kb(user: dict) -> InlineKeyboardMarkup:
     status_btn = "🟢 Автоответчик: ВКЛ" if user["is_active"] else "🔴 Автоответчик: ВЫКЛ"
+    mode_btn = (
+        f"🌙 Режим: Только когда не в сети ({OFFLINE_TIMEOUT_MIN} мин)"
+        if user.get("only_offline", 1)
+        else "⚡ Режим: Отвечать всегда"
+    )
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="✏️ Изменить основной текст", callback_data="edit_text")],
         [InlineKeyboardButton(text="🎯 Триггеры (ключевые слова)", callback_data="triggers_menu")],
         [InlineKeyboardButton(text="🔘 Функциональные кнопки", callback_data="func_buttons")],
+        [InlineKeyboardButton(text=mode_btn, callback_data="toggle_offline_mode")],
         [InlineKeyboardButton(text=status_btn, callback_data="toggle_active")],
         [InlineKeyboardButton(text=f"⭐ Продлить подписку ({SUB_PRICE_STARS} Stars)", callback_data="buy_sub")],
         [InlineKeyboardButton(text="🔄 Обновить статус", callback_data="refresh_menu")],
@@ -168,12 +189,18 @@ def format_menu_text(user: dict, triggers_count: int = 0) -> str:
 
     call_txt = "ВКЛ" if user.get("btn_call", 1) else "ВЫКЛ"
     ask_txt = "ВКЛ" if user.get("btn_ask", 1) else "ВЫКЛ"
+    mode_txt = (
+        f"Только когда не в сети (пауза {OFFLINE_TIMEOUT_MIN} мин после ваших сообщений)"
+        if user.get("only_offline", 1)
+        else "Отвечать всегда (даже во время переписки)"
+    )
 
     lines = [
         "🤖 <b>Панель управления автоответчиком</b>",
         "",
         f"🔗 <b>Telegram Business:</b> {conn_status}",
         f"💳 <b>Подписка:</b> {sub_status}",
+        f"🌙 <b>Режим работы:</b> {mode_txt}",
         f"🎯 <b>Активных триггеров:</b> {triggers_count} из {MAX_TRIGGERS}",
         f"🔘 <b>Кнопки под ответом:</b> Вызов ({call_txt}) | Вопрос ({ask_txt})",
         "",
@@ -382,6 +409,23 @@ async def cb_back_to_main(call: CallbackQuery, state: FSMContext):
     await call.message.edit_text(format_menu_text(user, len(triggers)), reply_markup=get_main_kb(user), parse_mode="HTML")
     await call.answer()
 
+@router.callback_query(F.data == "toggle_offline_mode")
+async def cb_toggle_offline_mode(call: CallbackQuery):
+    user = await get_user(call.from_user.id, call.from_user.username)
+    triggers = await get_user_triggers(call.from_user.id)
+    new_mode = 0 if user.get("only_offline", 1) else 1
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET only_offline = ? WHERE user_id = ?", (new_mode, call.from_user.id))
+        await db.commit()
+    user["only_offline"] = new_mode
+    await call.message.edit_text(format_menu_text(user, len(triggers)), reply_markup=get_main_kb(user), parse_mode="HTML")
+    msg = (
+        f"Режим изменен: бот отвечает, только если вы не писали {OFFLINE_TIMEOUT_MIN} мин."
+        if new_mode
+        else "Режим изменен: бот отвечает всегда."
+    )
+    await call.answer(msg)
+
 @router.callback_query(F.data == "func_buttons")
 async def cb_func_buttons(call: CallbackQuery):
     user = await get_user(call.from_user.id, call.from_user.username)
@@ -474,7 +518,6 @@ async def on_pre_checkout(query: PreCheckoutQuery):
 @router.message(F.successful_payment)
 async def on_successful_payment(message: Message):
     user = await get_user(message.from_user.id, message.from_user.username)
-    triggers = await get_user_triggers(message.from_user.id)
     now = datetime.now()
     current_until = datetime.fromisoformat(user["sub_until"]) if is_sub_active(user) else now
     new_until = (current_until + timedelta(days=30)).isoformat()
@@ -520,7 +563,6 @@ async def on_business_connection(connection: BusinessConnection):
 async def on_business_message(message: Message):
     conn_id = message.business_connection_id
     sender_id = message.from_user.id if message.from_user else None
-    logger.info(f"[BUSINESS_MSG] chat_id={message.chat.id}, sender_id={sender_id}, conn_id={conn_id}")
 
     if not conn_id or not sender_id:
         return
@@ -531,15 +573,27 @@ async def on_business_message(message: Message):
             owner = await cursor.fetchone()
 
     if not owner:
-        logger.warning(f"[BUSINESS_MSG] Владелец для conn_id={conn_id} не найден в БД!")
         return
 
     owner = dict(owner)
 
+    # Если сообщение отправил сам владелец аккаунта — фиксируем его активность «в сети»
     if sender_id == owner["user_id"]:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "UPDATE users SET last_active = ? WHERE user_id = ?",
+                (datetime.now().isoformat(), owner["user_id"]),
+            )
+            await db.commit()
+        logger.info(f"[BUSINESS_MSG] Владелец {owner['user_id']} в сети (отправил сообщение), таймер обновлен.")
         return
 
     if not owner["is_active"] or not is_sub_active(owner):
+        return
+
+    # Проверка режима «Отвечать только когда не в сети»
+    if owner.get("only_offline", 1) and is_owner_online(owner):
+        logger.info(f"[BUSINESS_MSG] Пропуск: владелец {owner['user_id']} недавно был в сети (< {OFFLINE_TIMEOUT_MIN} мин).")
         return
 
     # Проверяем триггеры по ключевым словам
